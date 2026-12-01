@@ -191,9 +191,9 @@ def build_output_excel(original: pd.DataFrame, daily: pd.DataFrame) -> bytes:
 
 # ---------------- APP ----------------
 
-st.set_page_config(page_title="Reservation Daily Split", page_icon="🗓️", layout="centered")
+st.set_page_config(page_title="Booking Revenue Splitter", page_icon="🗓️", layout="centered")
 
-st.title("🗓️ Reservation Daily Split")
+st.title("🗓️ Booking Revenue Splitter")
 st.caption(
     "Turn reservation-level bookings into one row per night, with revenue and fees "
     "split evenly across nights and dates as Excel date values."
@@ -262,7 +262,7 @@ with tab_original:
 st.download_button(
     "Download Excel (Original + Daily Split)",
     data=build_output_excel(df_input, df_daily),
-    file_name="reservations_daily_split.xlsx",
+    file_name="booking_revenue_split.xlsx",
     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     type="primary",
     icon="📥",
