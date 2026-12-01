@@ -1,183 +1,270 @@
-import os
-import streamlit as st
-import pandas as pd
+import re
 from io import BytesIO
 
+import pandas as pd
+import streamlit as st
 
-# --- Debug: show exactly which file Streamlit is running ---
-st.write("RUNNING FILE:", os.path.abspath(__file__))
+# ---------------- CONFIG ----------------
+
+REQUIRED_COLUMNS = ["Reservation Number", "Arrival", "Departure", "Booking Date"]
+
+TEMPLATE_COLUMNS = [
+    "Reservation Number",
+    "Apartment",
+    "Guest Name",
+    "Channel",
+    "Arrival",
+    "Departure",
+    "Booking Date",
+    "Base Revenue",
+    "Total Revenue",
+    "Room Revenue",
+    "SC on Room Revenue",
+    "VAT on Room Rev",
+    "VAT on SC",
+    "Cleaning Fees Without VAT",
+    "VAT on Cleaning Fees",
+    "Tourism Dirham Fees",
+    "Cleaning Fees",
+]
+
+# Input money column -> output column name
+MONEY_COLUMNS = {
+    "Base Revenue": "Base Revenue per Night",
+    "Total Revenue": "Total Revenue per Night",
+    "Room Revenue": "Room Revenue per Night",
+    "SC on Room Revenue": "Service Charge per Night",
+    "VAT on Room Rev": "VAT on Room Revenue per Night",
+    "VAT on SC": "VAT on Service Charge per Night",
+    "Cleaning Fees Without VAT": "Cleaning Fees (Excl VAT) per Night",
+    "VAT on Cleaning Fees": "VAT on Cleaning Fees per Night",
+    "Tourism Dirham Fees": "Tourism Dirham Fees per Night",
+    "Cleaning Fees": "Cleaning Fees per Night",
+}
+
+OUTPUT_COLUMNS = [
+    "Reservation Number",
+    "Apartment",
+    "Guest Name",
+    "Sub Channel",
+    "Date",
+    "Booking Date",
+    "Nights",
+    *MONEY_COLUMNS.values(),
+]
+
+EXCEL_EPOCH = pd.Timestamp("1899-12-30")
 
 
-def split_reservations(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    1 row per night.
-    Splits revenue/fee columns evenly across nights by dividing by total nights.
-    Date + Booking Date are converted to Excel serial date values (DATEVALUE style).
-    """
+# ---------------- HELPERS ----------------
 
+def clean_column_names(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
-    df.columns = df.columns.str.strip()
+    df.columns = (
+        df.columns.astype(str).str.replace(r"\s+", " ", regex=True).str.strip()
+    )
+    return df
 
-    required = ["Reservation Number", "Arrival", "Departure", "Booking Date"]
-    missing = [c for c in required if c not in df.columns]
+
+def to_money(series: pd.Series) -> tuple[pd.Series, pd.Series]:
+    """
+    Convert a column to numbers, accepting text like "1,000", "AED 1,000.50" or "(50)".
+    Returns (numbers, mask of cells that had a value but could not be read).
+    """
+    if pd.api.types.is_numeric_dtype(series):
+        return series.fillna(0.0).astype(float), pd.Series(False, index=series.index)
+
+    text = series.astype("string").str.strip()
+    negative = text.str.match(r"^\(.*\)$", na=False)
+    cleaned = text.str.replace(r"[^0-9.\-]", "", regex=True)
+    numbers = pd.to_numeric(cleaned, errors="coerce")
+    numbers = numbers.where(~negative, -numbers.abs())
+
+    unreadable = numbers.isna() & text.notna() & (text != "")
+    return numbers.fillna(0.0).astype(float), unreadable
+
+
+def to_excel_serial(dates: pd.Series) -> pd.Series:
+    return (pd.to_datetime(dates, errors="coerce") - EXCEL_EPOCH).dt.days
+
+
+def build_template_excel() -> bytes:
+    buffer = BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        pd.DataFrame(columns=TEMPLATE_COLUMNS).to_excel(
+            writer, sheet_name="Template", index=False
+        )
+    return buffer.getvalue()
+
+
+# ---------------- CORE LOGIC ----------------
+
+def split_reservations_daily(df: pd.DataFrame):
+    """
+    Returns (daily_df, skipped_df, unreadable_money_df).
+
+    - 1 row per night (Arrival up to the night before Departure)
+    - Money columns split evenly across nights, rounded to 2dp,
+      with any rounding remainder added to the last night so totals still match
+    - Rows that can't be split are returned in skipped_df, with a reason
+    """
+    df = clean_column_names(df)
+
+    missing = [c for c in REQUIRED_COLUMNS if c not in df.columns]
     if missing:
-        raise ValueError(f"Missing required columns: {missing}")
+        raise ValueError(f"Missing required columns: {', '.join(missing)}")
 
-    # --- Convert dates (strip time safely) ---
-    df["Arrival"] = pd.to_datetime(df["Arrival"], dayfirst=True, errors="coerce").dt.normalize()
-    df["Departure"] = pd.to_datetime(df["Departure"], dayfirst=True, errors="coerce").dt.normalize()
-    df["Booking Date"] = pd.to_datetime(df["Booking Date"], dayfirst=True, errors="coerce").dt.normalize()
+    df["_row"] = range(2, len(df) + 2)  # Excel row number (row 1 = headers)
 
-    # --- Build stay dates ---
-    df["Stay_dates"] = [
-        pd.date_range(start, end - pd.Timedelta(days=1), freq="D")
-        if pd.notna(start) and pd.notna(end) and end > start
-        else pd.DatetimeIndex([])
-        for start, end in zip(df["Arrival"], df["Departure"])
-    ]
+    for col in ["Arrival", "Departure", "Booking Date"]:
+        # format="mixed" reads each cell on its own (text and Excel dates can mix);
+        # normalize() drops times so 14:00 check-in / 11:00 check-out still counts as a night
+        df[col] = pd.to_datetime(
+            df[col], dayfirst=True, errors="coerce", format="mixed"
+        ).dt.normalize()
 
-    # --- Explode ---
-    df_daily = df.explode("Stay_dates").reset_index(drop=True)
-    df_daily = df_daily[df_daily["Stay_dates"].notna()].copy()
-
-    # --- Excel DATEVALUE epoch ---
-    EXCEL_EPOCH = pd.Timestamp("1899-12-30")
-
-    # --- Stay Date → DATEVALUE ---
-    df_daily["Date"] = (
-        (df_daily["Stay_dates"] - EXCEL_EPOCH)
-        .dt.days
-        .astype("Int64")
-    )
-
-    # --- Booking Date → DATEVALUE ---
-    df_daily["Booking Date"] = (
-        (df_daily["Booking Date"] - EXCEL_EPOCH)
-        .dt.days
-        .astype("Int64")
-    )
-
-    # --- Remove helper column ---
-    df_daily.drop(columns=["Stay_dates"], inplace=True)
-
-    # --- Nights count ---
-    total_nights = df_daily.groupby("Reservation Number")["Date"].transform("size")
-    df_daily["Nights"] = 1
-
-    # --- Revenue columns ---
-    money_cols = [
-        "Base Revenue",
-        "Total Revenue",
-        "Room Revenue",
-        "SC on Room Revenue",
-        "VAT on Room Rev",
-        "VAT on SC",
-        "Cleaning Fees Without VAT",
-        "VAT on Cleaning Fees",
-        "Tourism Dirham Fees",
-        "Cleaning Fees",
-    ]
-
+    # Money columns -> numbers, remembering anything we couldn't read
+    money_cols = [c for c in MONEY_COLUMNS if c in df.columns]
+    unreadable_rows = []
     for col in money_cols:
-        if col in df_daily.columns:
-            df_daily[col] = (
-                pd.to_numeric(df_daily[col], errors="coerce")
-                .fillna(0)
-                .div(total_nights)
-                .round(2)
+        original = df[col].copy()
+        df[col], bad = to_money(df[col])
+        for idx in df.index[bad]:
+            unreadable_rows.append(
+                {
+                    "Excel Row": df.at[idx, "_row"],
+                    "Reservation Number": df.at[idx, "Reservation Number"],
+                    "Column": col,
+                    "Value": original.at[idx],
+                }
             )
 
-    # --- Rename AFTER splitting ---
-    rename_map = {
-        "Base Revenue": "Base Revenue per Night",
-        "Total Revenue": "Total Revenue per Night",
-        "Room Revenue": "Room Revenue per Night",
-        "SC on Room Revenue": "SC on Room Revenue per Night",
-        "VAT on Room Rev": "VAT on Room Rev per Night",
-        "VAT on SC": "VAT on SC per Night",
-        "Cleaning Fees Without VAT": "Cleaning Fees Without VAT per Night",
-        "VAT on Cleaning Fees": "VAT on Cleaning Fees per Night",
-        "Tourism Dirham Fees": "Tourism Dirham Fees per Night",
-        "Cleaning Fees": "Cleaning Fees per Night",
-    }
-    df_daily = df_daily.rename(columns=rename_map)
+    # Work out which rows can't be split
+    nights = (df["Departure"] - df["Arrival"]).dt.days
+    reason = pd.Series(pd.NA, index=df.index, dtype="object")
+    reason[df["Arrival"].isna()] = "Arrival date missing or unreadable"
+    reason[reason.isna() & df["Departure"].isna()] = "Departure date missing or unreadable"
+    reason[reason.isna() & (nights == 0)] = "0 nights (Arrival = Departure)"
+    reason[reason.isna() & (nights < 0)] = "Departure is before Arrival"
 
-    if "Channel" in df_daily.columns:
-        df_daily = df_daily.rename(columns={"Channel": "Sub Channel"})
+    skipped = df.loc[reason.notna(), ["_row", "Reservation Number"]].copy()
+    skipped["Reason"] = reason[reason.notna()]
+    if money_cols:
+        skipped["Total value not split"] = df.loc[reason.notna(), money_cols].sum(axis=1)
+    skipped = skipped.rename(columns={"_row": "Excel Row"}).reset_index(drop=True)
 
-    for col in ["Arrival", "Departure"]:
-        if col in df_daily.columns:
-            df_daily.drop(columns=[col], inplace=True)
-
-    desired_cols = [
-        "Reservation Number",
-        "Apartment",
-        "Guest Name",
-        "Sub Channel",
-        "Date",          # Excel DATEVALUE
-        "Booking Date",  # Excel DATEVALUE
-        "Nights",
-        "Base Revenue per Night",
-        "Total Revenue per Night",
-        "Room Revenue per Night",
-        "SC on Room Revenue per Night",
-        "VAT on Room Rev per Night",
-        "VAT on SC per Night",
-        "Cleaning Fees Without VAT per Night",
-        "VAT on Cleaning Fees per Night",
-        "Tourism Dirham Fees per Night",
-        "Cleaning Fees per Night",
+    # Keep valid rows and expand to one row per night
+    good = df.loc[reason.isna()].copy()
+    good["_nights"] = nights[reason.isna()].astype(int)
+    good["_line"] = range(len(good))
+    good["_stay"] = [
+        pd.date_range(a, periods=n, freq="D")
+        for a, n in zip(good["Arrival"], good["_nights"])
     ]
+    daily = good.explode("_stay").reset_index(drop=True)
 
-    return df_daily[[c for c in desired_cols if c in df_daily.columns]]
+    # Split money evenly, round, push remainder to last night
+    is_last = ~daily["_line"].duplicated(keep="last")
+    for col in money_cols:
+        line_total = daily[col].round(2)
+        per_night = (daily[col] / daily["_nights"]).round(2)
+        remainder = (line_total - per_night * daily["_nights"]).round(2)
+        daily[col] = (per_night + remainder.where(is_last, 0.0)).round(2)
+
+    daily["Date"] = to_excel_serial(daily["_stay"])
+    daily["Booking Date"] = to_excel_serial(daily["Booking Date"])
+    daily["Nights"] = 1
+
+    daily = daily.rename(columns={"Channel": "Sub Channel", **MONEY_COLUMNS})
+    daily = daily[[c for c in OUTPUT_COLUMNS if c in daily.columns]]
+
+    return daily, skipped, pd.DataFrame(unreadable_rows)
 
 
-# ---------------- STREAMLIT APP ----------------
+def build_output_excel(original: pd.DataFrame, daily: pd.DataFrame) -> bytes:
+    buffer = BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        original.to_excel(writer, sheet_name="Original Data", index=False)
+        daily.to_excel(writer, sheet_name="Reservations Daily Split", index=False)
+    return buffer.getvalue()
 
-st.title("Reservation Daily Split Tool")
 
-st.write(
-    "Upload a reservations Excel file (.xlsx) and this tool will:\n"
-    "- Split each booking into daily rows (1 row per night)\n"
-    "- Split all revenue/fee columns evenly across nights\n"
-    "- Convert Date + Booking Date into Excel date values (DATEVALUE style)\n"
-    "- Return an Excel file with two sheets: Original Data + Reservations Daily Split."
+# ---------------- APP ----------------
+
+st.set_page_config(page_title="Reservation Daily Split", page_icon="🗓️", layout="centered")
+
+st.title("🗓️ Reservation Daily Split")
+st.caption(
+    "Turn reservation-level bookings into one row per night, with revenue and fees "
+    "split evenly across nights and dates as Excel date values."
 )
 
-uploaded_file = st.file_uploader("Upload Excel file", type=["xlsx"])
+with st.expander("Need the right format? Download the template"):
+    st.write(
+        f"Required columns: **{', '.join(REQUIRED_COLUMNS)}**. "
+        "Revenue and fee columns are optional and split automatically if present."
+    )
+    st.download_button(
+        "Download Excel template",
+        data=build_template_excel(),
+        file_name="reservations_template.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        icon="📄",
+    )
 
-if uploaded_file is not None:
-    try:
-        df_input = pd.read_excel(uploaded_file)
-        df_input.columns = df_input.columns.str.strip()
+uploaded_file = st.file_uploader("Upload your reservations file", type=["xlsx"])
 
-        st.subheader("Preview of uploaded data")
-        st.dataframe(df_input.head(), use_container_width=True)
+if uploaded_file is None:
+    st.info("Upload an Excel file (.xlsx) to get started.")
+    st.stop()
 
-        df_output = split_reservations(df_input)
+try:
+    df_input = clean_column_names(pd.read_excel(uploaded_file))
+    df_daily, df_skipped, df_unreadable = split_reservations_daily(df_input)
+except ValueError as e:
+    st.error(str(e))
+    st.stop()
+except Exception as e:
+    st.error(f"Couldn't read this file: {e}")
+    st.stop()
 
-        st.subheader("Preview of daily split (first 20 rows)")
-        st.dataframe(df_output.head(20), use_container_width=True)
-
-        buffer = BytesIO()
-        with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-            df_original = df_input.copy()
-            df_original.columns = df_original.columns.str.strip()
-            df_original.to_excel(writer, sheet_name="Original Data", index=False)
-            df_output.to_excel(writer, sheet_name="Reservations Daily Split", index=False)
-
-        buffer.seek(0)
-
-        st.download_button(
-            label="📥 Download Excel (Original + Daily Split)",
-            data=buffer,
-            file_name="reservations_with_daily_split.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
-
-    except Exception as e:
-        st.error(f"Something went wrong: {e}")
+# Summary
+c1, c2, c3 = st.columns(3)
+c1.metric("Reservations", f"{len(df_input) - len(df_skipped):,}")
+c2.metric("Nights", f"{len(df_daily):,}")
+if "Total Revenue per Night" in df_daily.columns:
+    c3.metric("Total Revenue", f"{df_daily['Total Revenue per Night'].sum():,.2f}")
 else:
-    st.info("Please upload an Excel file to begin.")
+    c3.metric("Skipped rows", f"{len(df_skipped):,}")
 
+# Warnings
+if not df_skipped.empty:
+    st.warning(
+        f"{len(df_skipped)} row(s) couldn't be split and are **not** in the daily output."
+    )
+    st.dataframe(df_skipped, hide_index=True, use_container_width=True)
 
+if not df_unreadable.empty:
+    st.warning(
+        f"{len(df_unreadable)} money value(s) couldn't be read and were treated as 0."
+    )
+    st.dataframe(df_unreadable, hide_index=True, use_container_width=True)
+
+# Previews
+tab_daily, tab_original = st.tabs(["Daily split", "Original data"])
+with tab_daily:
+    st.dataframe(df_daily.head(50), hide_index=True, use_container_width=True)
+    if len(df_daily) > 50:
+        st.caption(f"Showing first 50 of {len(df_daily):,} rows.")
+with tab_original:
+    st.dataframe(df_input.head(50), hide_index=True, use_container_width=True)
+
+st.download_button(
+    "Download Excel (Original + Daily Split)",
+    data=build_output_excel(df_input, df_daily),
+    file_name="reservations_daily_split.xlsx",
+    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    type="primary",
+    icon="📥",
+    use_container_width=True,
+)
